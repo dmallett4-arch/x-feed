@@ -5,6 +5,9 @@ from datetime import datetime, timezone
 
 ACCOUNTS = ["elonmusk", "grok", "bot"]   # handles without the @
 OUT = "posts.json"
+# Tried in order until one returns posts. "replies" includes replies, which accounts like @bot mostly post.
+ATTEMPTS = [["timeline", "--guest"], ["timeline"], ["replies", "--guest"], ["replies"]]
+TIME_KEYS = ("created_at", "createdAt", "created", "time", "date", "timestamp")
 
 
 def pick(o, *keys):
@@ -33,30 +36,36 @@ def when(v):
         return None
 
 
-TIME_KEYS = ("created_at", "createdAt", "created", "time", "date", "timestamp")
-
-
 def latest(handle):
-    r = subprocess.run(["x", "timeline", handle, "-o", "jsonl", "--guest"],
-                       capture_output=True, text=True, timeout=120)
-    if r.returncode != 0:
-        raise RuntimeError("x exited with code %d: %s" % (r.returncode, r.stderr.strip()[:300]))
-    rows = []
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                pass
-    if rows:
-        print("  first row for @%s: %s" % (handle, json.dumps(rows[0])[:600]))
-    posts = [o for o in rows
-             if pick(o, "text", "full_text", "content") and not pick(o, "pinned", "is_pinned")]
-    if not posts:
-        return None
-    posts.sort(key=lambda o: when(pick(o, *TIME_KEYS)) or 0, reverse=True)
-    return posts[0]
+    errors = []
+    for attempt in ATTEMPTS:
+        cmd = ["x", attempt[0], handle, "-o", "jsonl"] + attempt[1:]
+        name = " ".join(attempt)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            errors.append("%s: timed out" % name)
+            continue
+        if r.returncode != 0:
+            errors.append("%s: exit %d" % (name, r.returncode))
+            continue
+        rows = []
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+        posts = [o for o in rows
+                 if pick(o, "text", "full_text", "content") and not pick(o, "pinned", "is_pinned")]
+        if not posts:
+            errors.append("%s: no posts" % name)
+            continue
+        posts.sort(key=lambda o: when(pick(o, *TIME_KEYS)) or 0, reverse=True)
+        print("  @%s first row (%s): %s" % (handle, name, json.dumps(posts[0])[:500]))
+        return posts[0], name
+    raise RuntimeError("; ".join(errors))
 
 
 def main():
@@ -68,10 +77,7 @@ def main():
     ok = 0
     for h in ACCOUNTS:
         try:
-            o = latest(h)
-            if o is None:
-                print("@%s: no posts came back" % h)
-                continue
+            o, how = latest(h)
             ts = when(pick(o, *TIME_KEYS))
             data["xpost_" + h.lower()] = {
                 "value": pick(o, "text", "full_text", "content"),
@@ -79,7 +85,7 @@ def main():
                 "sub": datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else "",
             }
             ok += 1
-            print("@%s: ok" % h)
+            print("@%s: ok (via %s)" % (h, how))
         except Exception as e:
             print("@%s: failed - %s" % (h, e))
     if ok == 0:

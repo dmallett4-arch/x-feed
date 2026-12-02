@@ -3,6 +3,9 @@ on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+concurrency:
+  group: fetch-x-posts-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: write
 jobs:
@@ -10,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -17,12 +22,23 @@ jobs:
         run: |
           go install github.com/tamnd/x-cli/cmd/x@latest
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
-      - name: Fetch posts
-        run: python3 fetch_to_json.py
-      - name: Save posts.json
+      - name: Fetch and publish posts.json
+        env:
+          BRANCH: ${{ github.ref_name }}
         run: |
           git config user.name "x-feed bot"
           git config user.email "x-feed-bot@users.noreply.github.com"
-          git add posts.json
-          git commit -m "update posts" || exit 0
-          git push
+          for attempt in 1 2 3; do
+            git fetch origin "refs/heads/$BRANCH"
+            git switch --detach FETCH_HEAD
+            base=$(git rev-parse HEAD)
+            python3 fetch_to_json.py
+            git add posts.json
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -m "update posts"
+            if git push origin "HEAD:refs/heads/$BRANCH"; then exit 0; fi
+            git fetch origin "refs/heads/$BRANCH"
+            if [ "$(git rev-parse FETCH_HEAD)" = "$base" ]; then exit 1; fi
+          done
+          echo "Branch advanced during all three publish attempts."
+          exit 1
